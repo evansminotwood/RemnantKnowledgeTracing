@@ -1,6 +1,6 @@
 Estimate a randomized controlled trial's treatment effect, controlling for each student's prior knowledge.
 
-The prior-knowledge control comes from knowledge-tracing models (BKT, DKT, DKT-P) trained on a **remnant**: problem
+The prior-knowledge control comes from knowledge-tracing models (BKT, DKT, DKT-P, IRT) trained on a **remnant**: problem
 logs from students who were not in the trial. The trained models predict how each trial student will do on their
 next problem, using only logs from before that problem. That prediction is then the control in
 `outcome ~ treatment * control`. A control that predicts the outcome better gives a narrower confidence interval for
@@ -20,6 +20,7 @@ uv run python analyzeRCT.py <remnant> <columns> <rct_students> <rct_data> [model
 - [Inputs](#inputs)
 - [schema.yaml](#schemayaml)
 - [Models](#models)
+- [DKT settings and grid search](#dkt-settings-and-grid-search)
 - [Outputs](#outputs)
 - [Reading the results](#reading-the-results)
 - [Reusing trained models](#reusing-trained-models)
@@ -58,10 +59,10 @@ With the data in this repository:
 
 ```bash
 uv run python analyzeRCT.py Data/Remnant.csv "end_time,discrete_score,problem_id,user_xid" \
-    Data/PriorRCT.csv Data/RCT.csv --Prior5 --BKT --DKT --DKT-P --out results/all_models
+    Data/PriorRCT.csv Data/RCT.csv --Prior5 --BKT --DKT --DKT-P --IRT --out results/all_models
 ```
 
-On a laptop CPU, the first run takes about 70 minutes: about 10 for BKT, and the rest DKT and DKT-P training. Running again with the same
+On a laptop CPU, the first run takes about 70 minutes: about 10 for BKT, a few for IRT, and the rest DKT and DKT-P training. Running again with the same
 `--out` reuses the trained models and finishes in a few minutes. The report is written to
 `results/all_models/summary.md`.
 
@@ -82,7 +83,9 @@ On a laptop CPU, the first run takes about 70 minutes: about 10 for BKT, and the
 | `--BKT` | Adds Bayesian knowledge tracing. |
 | `--DKT` | Adds deep knowledge tracing. |
 | `--DKT-P` | Adds deep knowledge tracing with problem difficulty. |
-| `--IRT` | Adds item response theory. Not implemented yet, see [Known limitations](#known-limitations). |
+| `--IRT` | Adds item response theory (2PL). |
+| `--cold-start` | Adds a cold-start report: how much practice each student had on the target's skill, and every model's AUC by that practice. |
+| `--dkt-config PATH` | DKT / DKT-P settings, with optional grid search. See [DKT settings and grid search](#dkt-settings-and-grid-search). |
 | `--schema PATH` | Column schema to use. Default: `schema.yaml` next to `rct_data`. |
 | `--out DIR` | Where results go. Default: `results/<date-time>`. |
 
@@ -159,14 +162,52 @@ log after that event.
 | --- | --- | --- | --- |
 | `--Prior5` | Mean of the previous 5 scores | Nothing | Read from `rct_data.prior5` when set, otherwise computed from rct_students. |
 | `--BKT` | Bayesian knowledge tracing with forgetting (pyBKT) | Remnant | One parameter set per skill, 5 EM restarts. Fitted in a subprocess (pyBKT's OpenMP clashes with PyTorch on macOS). |
-| `--DKT` | LSTM over (skill, correct) | Remnant | Embed 100, hidden 200, lr 3e-3. |
-| `--DKT-P` | LSTM over (skill, correct) + (problem, correct), with a next-problem embedding | Remnant | Embed 64, hidden 256, dropout 0.2, lr 1e-3. Problems seen fewer than 10 times share one embedding. |
+| `--DKT` | LSTM over (skill, correct) | Remnant | Embed 100, hidden 200, 1 layer, lr 3e-3. |
+| `--DKT-P` | LSTM over (skill, correct) + (problem, correct), with a next-problem embedding | Remnant | Embed 64, hidden 256, 1 layer, dropout 0.2, lr 1e-3. Problems seen fewer than 10 times share one embedding. |
+| `--IRT` | 2PL item response theory: P(correct) = sigmoid(a · (ability − difficulty)) | Remnant | Difficulty and discrimination per problem (problems seen fewer than 10 times share one set). Each student's ability is re-estimated from their previous 200 logs before every target. |
 
 DKT and DKT-P are trained for up to 30 epochs. Training stops early once validation AUC hasn't improved for 3 epochs,
-using 10% of remnant students held out for validation. The hyperparameters are the winners of the grid search run
-on Turing.
+using 10% of remnant students held out for validation. The default hyperparameters are the winners of the grid
+search run on Turing; see below to change them.
 
 Predictions use only logs from before the target problem, so nothing after treatment leaks into the control.
+
+---
+
+## DKT settings and grid search
+
+[dkt.yaml](dkt.yaml) lists every DKT and DKT-P setting with its default, and running with it unchanged is the same as
+running without it. Copy it, edit it, and pass it with `--dkt-config`:
+
+```yaml
+DKT:
+  hidden_dim: [100, 200]   # a list is grid-searched
+  num_layers: [1, 2]
+training:
+  epochs: 20
+```
+
+- **Any setting can be a list.** Every combination of the lists is trained (here 2 × 2 = 4 DKT models). The one with
+  the best validation AUC is kept and used for the analysis.
+- **Settings you leave out keep their default.** A misspelled setting is an error, not silently ignored.
+- **Every combination is recorded** in `<out>/models/dkt_grid.csv`, with its validation AUC and best epoch.
+- **Saved models are retrained only when their settings change.** A `dkt_models.pt` copied in from elsewhere (such
+  as a Turing run) has no settings recorded, so it is always used as is.
+
+| Setting | DKT | DKT-P | What it is |
+| --- | --- | --- | --- |
+| `embed_dim` | 100 | 64 | size of the input embeddings |
+| `hidden_dim` | 200 | 256 | LSTM hidden units per layer |
+| `num_layers` | 1 | 1 | stacked LSTM layers |
+| `dropout` | | 0.2 | DKT-P output dropout, and between LSTM layers when `num_layers` > 1 |
+| `lr` | 3e-3 | 1e-3 | Adam learning rate |
+| `weight_decay` | 0 | 1e-5 | Adam weight decay |
+| `training.epochs` | 30 | 30 | maximum epochs |
+| `training.patience` | 3 | 3 | epochs without a validation AUC gain before stopping |
+| `training.batch_size` | 256 | 256 | sequences per batch |
+
+A grid multiplies training time: on the data in this repository each DKT model takes roughly 10 to 40 minutes on a
+laptop CPU.
 
 ---
 
@@ -178,9 +219,12 @@ results/<name>/
 ├── predictions.csv    each trial event with its target log and every model's prediction
 ├── effects.csv        treatment effect per control and standard-error type
 ├── summary.md         the report to read
+├── cold_start.csv     with --cold-start: each model's AUC by earlier attempts on the skill
 └── models/            trained models, reused by later runs with the same --out
     ├── bkt_params.csv
-    └── dkt_models.pt
+    ├── dkt_models.pt
+    ├── dkt_grid.csv   every DKT / DKT-P setting combination tried, with its validation AUC
+    └── irt_params.csv
 ```
 
 `results/` is ignored by git.
@@ -197,6 +241,15 @@ trial events: those every selected model could score.
 | effect (pp) | Average treatment effect in percentage points: the mean difference between predicting every event as treated and as control. Shown as estimate ± 95% CI half-width. |
 | odds ratio | Treatment odds ratio at the average value of the control, with its 95% CI. |
 | AUC, R² | How well the control predicts the outcome. Higher values give narrower CIs. |
+
+**Model fit.** A second table shows how well each model's prediction on its own predicts the outcome: AUC, and
+accuracy with a prediction of 0.5 or more counted as correct. The row "always the more common outcome" is the
+accuracy to beat.
+
+**Cold start** (with `--cold-start`). For each prediction target, the number of earlier attempts the student had on
+that target's skill, and each model's AUC at 0, 1-2, 3-5, 6-10 and more than 10 attempts. A model has little to go
+on for a skill the student hasn't practised. Without a skill column every problem is its own skill, so nearly every
+target is a cold start (98% in the data here), and BKT then predicts from problem difficulty alone.
 
 **Standard errors.** `effects.csv` has every type, and `summary.md` compares their CI widths.
 
@@ -220,10 +273,11 @@ Training is the slow part. A model is trained only if `<out>/models` doesn't hav
 
 - Pass the same `--out` to reuse models from an earlier run, for example to add `--Prior5` or to rerun after editing
   `schema.yaml`.
-- Copy a `bkt_params.csv` or `dkt_models.pt` from elsewhere (such as a Turing run) into `<out>/models` before
+- Copy a `bkt_params.csv`, `dkt_models.pt` or `irt_params.csv` from elsewhere (such as a Turing run) into `<out>/models` before
   running. The formats are the same as the Turing notebooks'.
 
-If the remnant changes, use a new `--out`. Otherwise the old models are reused without warning.
+If the remnant changes, use a new `--out`. Otherwise the old models are reused without warning. (DKT settings are
+the exception: changing them retrains DKT.)
 
 ---
 
@@ -233,7 +287,7 @@ If the remnant changes, use a new `--out`. Otherwise the old models are reused w
 `glmer(outcome ~ treatment * control + (1|user) + (1|problem) + (1|class))`.
 
 ```bash
-Rscript R/glmer.R results/all_models/predictions.csv results/all_models/glmer prior5 bkt dkt dkt_p
+Rscript R/glmer.R results/all_models/predictions.csv results/all_models/glmer prior5 bkt dkt dkt_p irt
 ```
 
 It writes odds ratios (`_terms.csv`), fit statistics (`_fit.csv`) and percentage-point effects (`_pp.csv`). It needs
@@ -264,7 +318,8 @@ analyzerct/
     ├── prior5.py
     ├── bkt.py
     ├── dkt.py           DKT and DKT-P
-    └── irt.py           placeholder
+    └── irt.py
+dkt.yaml                 DKT / DKT-P settings (the defaults), for --dkt-config
 R/glmer.R                optional mixed-model analysis
 tests/                   synthetic end-to-end tests
 Data/                    the MQP trial data (Git LFS)
@@ -275,8 +330,6 @@ cli-design/README.md     original design notes
 
 ## Known limitations
 
-- **IRT is not implemented.** `irt.py` is a placeholder, so `--IRT` fails, and so does the test
-  `test_every_model_end_to_end` (which uses it).
 - **Problems as skills.** Without a skill column, BKT becomes a per-problem model and DKT has about 99,000 "skills".
   This works, but real skill ids would likely give stronger BKT and DKT models.
 - **Schema inference needs unique log ids.** If `rct_students` repeats a log id (as `PriorRCT.csv` does), the order

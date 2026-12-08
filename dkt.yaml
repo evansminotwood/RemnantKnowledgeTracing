@@ -1,0 +1,28 @@
+# DKT / DKT-P settings for analyzeRCT.py:  --dkt-config dkt.yaml
+#
+# These are the built-in defaults (the Turing grid-search winners), so running with this file unchanged is the same
+# as running without it. Any setting may be a list, e.g. hidden_dim: [128, 256]; every combination of the lists is
+# trained and the one with the best validation AUC (10% of remnant students held out) is kept. All combinations and
+# their validation AUCs are written to <out>/models/dkt_grid.csv. Leave out a setting to keep its default.
+#
+# Saved models in <out>/models are retrained only when these settings change.
+
+DKT:
+  embed_dim: 100
+  hidden_dim: 200
+  num_layers: 1        # stacked LSTM layers
+  lr: 0.003
+  weight_decay: 0.0
+
+DKT-P:
+  embed_dim: 64
+  hidden_dim: 256
+  num_layers: 1        # stacked LSTM layers; with more than 1, dropout is also applied between them
+  dropout: 0.2
+  lr: 0.001
+  weight_decay: 0.00001
+
+training:              # shared by every combination
+  epochs: 30           # maximum; training stops early when validation AUC stalls
+  patience: 3          # epochs without a validation AUC gain before stopping
+  batch_size: 256
