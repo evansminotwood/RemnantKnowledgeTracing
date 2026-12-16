@@ -1,9 +1,12 @@
 """Deep knowledge tracing (DKT) and DKT with problem difficulty (DKT-P), both kept in one checkpoint.
 
 Model classes, tensor layout and checkpoint format are the ones in bkt_dkt_2425.ipynb, so the dkt_models.pt from
-the Turing runs loads here unchanged. Hyperparameters are the Turing grid-search winners.
+the Turing runs loads here unchanged. The default hyperparameters are the Turing grid-search winners; a YAML config
+(--dkt-config) overrides them, and any setting given as a list is grid-searched (best validation AUC wins).
 """
+import itertools
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,8 +17,9 @@ from .. import log
 from . import positions, with_skill
 
 FILE = "dkt_models.pt"
-PARAMS = {"DKT": {"embed_dim": 100, "hidden_dim": 200, "lr": 3e-3, "weight_decay": 0.0},
-          "DKT-P": {"embed_dim": 64, "hidden_dim": 256, "dropout": 0.2, "lr": 1e-3, "weight_decay": 1e-5}}
+PARAMS = {"DKT": {"embed_dim": 100, "hidden_dim": 200, "num_layers": 1, "lr": 3e-3, "weight_decay": 0.0},
+          "DKT-P": {"embed_dim": 64, "hidden_dim": 256, "num_layers": 1, "dropout": 0.2, "lr": 1e-3,
+                    "weight_decay": 1e-5}}
 MAX_LEN = 200            # window length (training windows and prediction context)
 EPOCHS = 30
 PATIENCE = 3             # early stopping: epochs without a validation AUC gain
@@ -27,10 +31,10 @@ MIN_PROBLEM_COUNT = 10   # rarer problems share one "unknown problem" embedding
 class DKTModel(nn.Module):
     """LSTM over (skill, correct) embeddings, one output per skill; the next problem's skill output is used."""
 
-    def __init__(self, num_skills, embed_dim, hidden_dim):
+    def __init__(self, num_skills, embed_dim, hidden_dim, num_layers=1):
         super().__init__()
         self.embedding = nn.Embedding(2 * num_skills + 1, embed_dim, padding_idx=2 * num_skills)
-        self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True)
+        self.lstm = nn.LSTM(embed_dim, hidden_dim, num_layers=num_layers, batch_first=True)
         self.fc = nn.Linear(hidden_dim, num_skills)
 
     def forward(self, b):
@@ -43,11 +47,12 @@ class ProblemDKTModel(nn.Module):
     """LSTM over (skill, correct) + (problem, correct) embeddings; the hidden state is combined with an embedding of
     the next problem's skill + problem, so the model can learn per-problem difficulty."""
 
-    def __init__(self, num_skills, num_problems, embed_dim, hidden_dim, dropout=0.2):
+    def __init__(self, num_skills, num_problems, embed_dim, hidden_dim, dropout=0.2, num_layers=1):
         super().__init__()
         self.in_skill = nn.Embedding(2 * num_skills + 1, embed_dim, padding_idx=2 * num_skills)
         self.in_problem = nn.Embedding(2 * num_problems + 1, embed_dim, padding_idx=2 * num_problems)
-        self.lstm = nn.LSTM(embed_dim, hidden_dim, batch_first=True)
+        self.lstm = nn.LSTM(embed_dim, hidden_dim, num_layers=num_layers, batch_first=True,
+                            dropout=dropout if num_layers > 1 else 0.0)
         self.q_skill = nn.Embedding(num_skills, embed_dim)
         self.q_problem = nn.Embedding(num_problems, embed_dim)
         self.out = nn.Sequential(nn.Linear(hidden_dim + embed_dim, hidden_dim), nn.ReLU(), nn.Dropout(dropout),
@@ -60,9 +65,43 @@ class ProblemDKTModel(nn.Module):
 
 
 def make_model(name, params, num_skills, num_problems):
+    layers = params.get("num_layers", 1)   # Turing checkpoints have no num_layers: they are 1-layer
     if name == "DKT":
-        return DKTModel(num_skills, params["embed_dim"], params["hidden_dim"])
-    return ProblemDKTModel(num_skills, num_problems, params["embed_dim"], params["hidden_dim"], params["dropout"])
+        return DKTModel(num_skills, params["embed_dim"], params["hidden_dim"], layers)
+    return ProblemDKTModel(num_skills, num_problems, params["embed_dim"], params["hidden_dim"], params["dropout"],
+                           layers)
+
+
+# ---------------------------------------------------------------- config
+
+def config(path=None):
+    """Settings per model plus training settings, from the defaults overridden by a YAML file. A value may be a
+    list, which is grid-searched. Unknown keys are an error, so a typo doesn't silently fall back to a default."""
+    cfg = {name: dict(p) for name, p in PARAMS.items()}
+    cfg["training"] = {"epochs": EPOCHS, "patience": PATIENCE, "batch_size": BATCH_SIZE}
+    if path is not None:
+        import yaml
+        user = yaml.safe_load(Path(path).read_text()) or {}
+        for section, values in user.items():
+            if section not in cfg:
+                raise SystemExit(f"{path}: unknown section {section!r}; expected one of {list(cfg)}")
+            unknown = set(values or {}) - set(cfg[section])
+            if unknown:
+                raise SystemExit(f"{path}: unknown {section} setting(s) {sorted(unknown)}; expected {list(cfg[section])}")
+            cfg[section].update(values or {})
+    return cfg
+
+
+def grid(settings):
+    """Every combination of the list-valued settings."""
+    keys = list(settings)
+    values = [v if isinstance(v, list) else [v] for v in settings.values()]
+    return [dict(zip(keys, combo)) for combo in itertools.product(*values)]
+
+
+def spec(cfg, name):
+    """What a trained model depends on; a saved model is retrained when this changes."""
+    return {"model": cfg[name], "training": cfg["training"]}
 
 
 # ---------------------------------------------------------------- tensors
@@ -132,8 +171,8 @@ def _predict_positions(model, tensors, device, batch_size=1024):
     return torch.cat(out)
 
 
-def _train_one(model, name, params, fit_t, val_t, device, seed=0):
-    """Adam + BCE, early stopping on validation AUC; returns the best-epoch model."""
+def _train_one(model, name, params, training, fit_t, val_t, device, seed=0):
+    """Adam + BCE, early stopping on validation AUC; returns (best-epoch model, its val AUC, its epoch)."""
     from sklearn.metrics import roc_auc_score
     torch.manual_seed(seed)
     model = model.to(device)
@@ -143,13 +182,14 @@ def _train_one(model, name, params, fit_t, val_t, device, seed=0):
     val_mask = val_t["row_idx"] >= 0
     val_y = val_t["tgt_correct"][val_mask].numpy()
     best_auc, best_epoch, best_state = -1.0, 0, None
-    for epoch in range(1, EPOCHS + 1):
+    epochs, patience, batch_size = training["epochs"], training["patience"], training["batch_size"]
+    for epoch in range(1, epochs + 1):
         t0 = time.time()
         model.train()
         perm = torch.randperm(n_fit)
         loss_sum = n_sum = 0.0
-        for i in range(0, n_fit, BATCH_SIZE):
-            idx = perm[i:i + BATCH_SIZE]
+        for i in range(0, n_fit, batch_size):
+            idx = perm[i:i + batch_size]
             b = _batch(fit_t, idx, device)
             m = (fit_t["row_idx"][idx] >= 0).float().to(device)
             opt.zero_grad()
@@ -159,21 +199,22 @@ def _train_one(model, name, params, fit_t, val_t, device, seed=0):
             loss_sum += loss.item() * m.sum().item()
             n_sum += m.sum().item()
         val_auc = roc_auc_score(val_y, _predict_positions(model, val_t, device)[val_mask].numpy())
-        log(f"[{name}] epoch {epoch}/{EPOCHS} loss {loss_sum / n_sum:.4f} | val AUC {val_auc:.4f} | {time.time() - t0:.0f}s")
+        log(f"[{name}] epoch {epoch}/{epochs} loss {loss_sum / n_sum:.4f} | val AUC {val_auc:.4f} | {time.time() - t0:.0f}s")
         if val_auc > best_auc:
             best_auc, best_epoch = val_auc, epoch
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        elif epoch - best_epoch >= PATIENCE:
-            log(f"[{name}] early stop: no val AUC improvement for {PATIENCE} epochs")
+        elif epoch - best_epoch >= patience:
+            log(f"[{name}] early stop: no val AUC improvement for {patience} epochs")
             break
     model.load_state_dict(best_state)
     log(f"[{name}] best epoch {best_epoch} (val AUC {best_auc:.4f})")
-    return model.eval()
+    return model.eval(), best_auc, best_epoch
 
 
-def fit(remnant, names, device, ckpt=None, seed=0, split_seed=42):
-    """Train `names` on the remnant (VAL_FRAC of students held out for early stopping) and add them to ckpt,
-    keeping its skill / problem vocabularies when it has them. ckpt = (models, params, skill_to_idx, problem_to_idx)."""
+def fit(remnant, names, device, cfg, ckpt=None, seed=0, split_seed=42):
+    """Train `names` on the remnant (VAL_FRAC of students held out for early stopping and for picking the best grid
+    combination) and add them to ckpt, keeping its skill / problem vocabularies when it has them.
+    ckpt = (models, params, skill_to_idx, problem_to_idx). Returns (ckpt, one row per grid combination tried)."""
     kt = with_skill(remnant)
     users = kt["user_id"].unique()
     val_users = set(users[np.random.default_rng(split_seed).permutation(len(users))[:int(VAL_FRAC * len(users))]])
@@ -187,11 +228,22 @@ def fit(remnant, names, device, ckpt=None, seed=0, split_seed=42):
     fit_df, val_df = fit_df[fit_df["skill_id"].isin(s2i)], val_df[val_df["skill_id"].isin(s2i)]
     log(f"[DKT] {len(fit_df):,} training / {len(val_df):,} validation logs | {len(s2i):,} skills | {len(p2i):,} problems")
     fit_t, val_t = training_tensors(fit_df, s2i, p2i), training_tensors(val_df, s2i, p2i)
+    rows = []
     for name in names:
-        model = make_model(name, PARAMS[name], len(s2i), len(p2i) + 1)
-        models[name] = _train_one(model, name, PARAMS[name], fit_t, val_t, device, seed)
-        params[name] = PARAMS[name]
-    return models, params, s2i, p2i
+        combos = grid(cfg[name])
+        best = None
+        for k, p in enumerate(combos, 1):
+            log(f"[{name}] grid {k}/{len(combos)}: {p}")
+            model, auc, epoch = _train_one(make_model(name, p, len(s2i), len(p2i) + 1), name, p, cfg["training"],
+                                           fit_t, val_t, device, seed)
+            rows.append({"model": name, **p, "best_epoch": epoch, "val_auc": auc})
+            if best is None or auc > best[1]:
+                best = (model, auc, p)
+        models[name], params[name] = best[0], best[2]
+        params[name]["spec"] = spec(cfg, name)
+        if len(combos) > 1:
+            log(f"[{name}] grid winner: {best[2]} (val AUC {best[1]:.4f})")
+    return (models, params, s2i, p2i), rows
 
 
 def save(ckpt, path):

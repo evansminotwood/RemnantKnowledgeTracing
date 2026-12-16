@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from analyzerct import columns, effects, load, log, predict
+from analyzerct import coldstart, columns, effects, load, log, predict
 from analyzerct.models import bkt, dkt, irt
 
 FLAGS = ["Prior5", "BKT", "DKT", "DKT-P", "IRT"]
@@ -30,6 +30,10 @@ def parse_args(argv=None):
     p.add_argument("--DKT", action="store_true", help="deep knowledge tracing")
     p.add_argument("--DKT-P", dest="DKT_P", action="store_true", help="deep knowledge tracing with problem difficulty")
     p.add_argument("--IRT", action="store_true", help="item response theory")
+    p.add_argument("--dkt-config", type=Path, help="YAML of DKT / DKT-P settings; a list of values is grid-searched "
+                                                     "(default: the built-in settings, see dkt.yaml)")
+    p.add_argument("--cold-start", action="store_true",
+                   help="report how much practice students had on each target's skill, and each model's AUC by it")
     p.add_argument("--schema", type=Path, help="column schema to use (default: schema.yaml next to rct_data)")
     p.add_argument("--out", type=Path, help="where results go (default: results/<date-time>)")
     a = p.parse_args(argv)
@@ -81,12 +85,23 @@ def get_models(a, remnant, device):
         models["bkt"] = bkt.load(path)
     names = [n for n in ["DKT", "DKT-P"] if n in a.flags]
     if names:
+        cfg = dkt.config(a.dkt_config)
         path = mdir / dkt.FILE
         ckpt = dkt.load(path, device) if path.exists() else None
-        todo = [n for n in names if ckpt is None or n not in ckpt[0]]
+
+        def stale(n):   # a model copied in without its settings (e.g. from Turing) is used as is
+            saved = ckpt[1][n].get("spec")
+            if saved is not None and saved != dkt.spec(cfg, n):
+                log(f"[{n}] settings changed since {path} was trained: retraining")
+                return True
+            return False
+        todo = [n for n in names if ckpt is None or n not in ckpt[0] or stale(n)]
         if todo:
-            ckpt = dkt.fit(remnant, todo, device, ckpt)
+            ckpt, rows = dkt.fit(remnant, todo, device, cfg, ckpt)
             dkt.save(ckpt, path)
+            gpath = mdir / "dkt_grid.csv"
+            old = pd.read_csv(gpath) if gpath.exists() else pd.DataFrame(columns=["model"])
+            pd.concat([old[~old["model"].isin(todo)], pd.DataFrame(rows)], ignore_index=True).to_csv(gpath, index=False)
         models["dkt"] = ckpt
     if "IRT" in a.flags:
         path = mdir / irt.FILE
@@ -115,6 +130,14 @@ def estimate(pred, flags, se_types):
     return eff, effects.raw_difference(y, t), d
 
 
+def model_fit(d, flags):
+    """How well each model's own prediction (P(correct) on the next problem) predicts the outcome."""
+    from sklearn.metrics import roc_auc_score
+    y = d["outcome"].to_numpy()
+    rows = [(f, roc_auc_score(y, d[predict.COLUMN[f]]), ((d[predict.COLUMN[f]] >= 0.5) == y).mean()) for f in flags]
+    return rows, max(y.mean(), 1 - y.mean())
+
+
 def summary_md(a, eff, raw, d, pred, se):
     s = eff[eff["se_type"] == se]
     lines = [
@@ -136,6 +159,13 @@ def summary_md(a, eff, raw, d, pred, se):
               "difference between predicting every event as treated and as control; ± is the half-width of the 95% CI. "
               "AUC and R² (latent scale) say how well the model predicts the outcome. "
               "The raw difference uses the textbook SE, which treats events as independent.", "",
+              "## Model fit", "",
+              "How well each model's prediction alone (P(correct) on the student's next problem) predicts the "
+              "outcome, on the same trial events. Accuracy counts a prediction of 0.5 or more as correct.", "",
+              "| model | AUC | accuracy |", "| --- | ---: | ---: |"]
+    fit, majority = model_fit(d, a.flags)
+    lines += [f"| {f} | {auc:.3f} | {acc:.3f} |" for f, auc, acc in fit]
+    lines += [f"| always the more common outcome | 0.500 | {majority:.3f} |", "",
               "## 95% CI half-width (±, percentage points) by standard error", ""]
     w = eff.pivot_table(index="control", columns="se_type", values="pp ± (half-width)", sort=False)
     w = w[[c for c in effects.SE_TYPES if c in w]]
@@ -143,7 +173,24 @@ def summary_md(a, eff, raw, d, pred, se):
     lines += [f"| {i} | " + " | ".join(f"{v:.2f}" for v in r) + " |" for i, r in w.iterrows()]
     lines += ["", "`model`: independent events · `hc0`: robust · `student` / `class` / `problem`: clustered · "
               "`student+problem`: two-way clustered. Every SE type is in effects.csv."]
+    if "target_opportunity" in d:
+        lines += cold_start_md(d, a.flags)
     return "\n".join(lines) + "\n"
+
+
+def cold_start_md(d, flags):
+    s = coldstart.summary(d)
+    t = coldstart.table(d, {f: predict.COLUMN[f] for f in flags})
+    lines = ["", "## Cold start", "",
+             f"Earlier attempts by the student on the target problem's skill, over the {s['events']:,} events whose "
+             f"skill is known: median {s['median']:.0f}, mean {s['mean']:.1f}; {s['none']:.0%} with none, "
+             f"{s['under 3']:.0%} with fewer than 3, {s['10 or more']:.0%} with 10 or more. Each model's AUC on the "
+             "outcome, by that practice (also in cold_start.csv):", "",
+             "| " + " | ".join(t.columns) + " |", "| --- |" + " ---: |" * (len(t.columns) - 1)]
+    for _, r in t.iterrows():
+        lines.append(f"| {r['earlier attempts']} | {r['events']:,} | {r['mean outcome']:.3f} | " +
+                     " | ".join(f"{r[c]:.3f}" for c in t.columns[3:]) + " |")
+    return lines
 
 
 def main(argv=None):
@@ -164,12 +211,16 @@ def main(argv=None):
 
     models = get_models(a, remnant, device)
     pred = predict.predict(rct, history, remnant, models, a.flags, device)
+    if a.cold_start:
+        pred["target_opportunity"] = coldstart.opportunities(history, pred["target_log"].to_numpy())
     pred.to_csv(a.out / "predictions.csv", index=False)
 
     se_types = ["model", "hc0", "student"] + (["class"] if schema["rct_data"]["class"] else []) + \
                (["problem", "student+problem"] if schema["rct_data"]["problem"] else [])
     eff, raw, d = estimate(pred, a.flags, se_types)
     eff.to_csv(a.out / "effects.csv", index=False)
+    if a.cold_start:
+        coldstart.table(d, {f: predict.COLUMN[f] for f in a.flags}).to_csv(a.out / "cold_start.csv", index=False)
     summary = summary_md(a, eff, raw, d, pred, se_types[-1] if schema["rct_data"]["problem"] else "student")
     (a.out / "summary.md").write_text(summary)
     log("\n" + summary + f"\n[run] done -> {a.out}")
