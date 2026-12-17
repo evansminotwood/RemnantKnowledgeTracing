@@ -56,19 +56,16 @@ def _scored_logs(df, cols, name):
 def remnant(path, cols, exclude):
     df = apply_exclude(read(path, needed(cols, exclude, path)), exclude, "remnant")
     d = _scored_logs(df, cols, "remnant")
-    if not cols.get("skill"):
-        d["skill_id"] = d["problem_id"]   # no skill column: each problem is its own skill
+    if cols.get("skill"):
+        d["skill_id"] = d["skill_id"].fillna(-1).astype(int)
+    else:
+        d["skill_id"] = d["problem_id"]
     return d
 
-
 def history(df, cols, exclude, skills):
-    """Scored logs of the RCT students. skill_id is rct_students' own skill column when the schema names one, and
-    otherwise (or where it is blank) the remnant's skill for that problem; -1 if neither has one."""
     d = _scored_logs(apply_exclude(df, exclude, "rct_students"), cols, "rct_students")
-    own = d["skill_id"] if "skill_id" in d else pd.Series(np.nan, index=d.index)
-    d["skill_id"] = own.fillna(d["problem_id"].map(skills)).fillna(-1).astype(int)
-    log(f"[rct_students] logs with a skill: {(d['skill_id'] != -1).mean():.1%} "
-        f"({own.notna().mean():.1%} from rct_students' own column, the rest from the remnant)")
+    d["skill_id"] = d["problem_id"].map(skills).fillna(-1).astype(int)
+    log(f"[rct_students] logs with a remnant skill: {(d['skill_id'] != -1).mean():.1%}")
     return d
 
 
@@ -109,6 +106,6 @@ def rct(df, cols, exclude, binary=True, extra=()):
 
 
 def skill_map(remnant):
-  """problem_id -> skill_id from the remnant (rct_students carries no skills)."""
-  m = remnant.drop_duplicates("problem_id")
-  return m.set_index("problem_id")["skill_id"].fillna(-1).astype(int)
+    """problem_id -> remnant skill_id, preferring a real skill over -1."""
+    m = remnant[remnant["skill_id"] != -1].drop_duplicates("problem_id")
+    return m.set_index("problem_id")["skill_id"].astype(int)
