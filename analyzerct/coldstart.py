@@ -27,15 +27,27 @@ def summary(d):
             "under 3": (v < 3).mean(), "10 or more": (v >= 10).mean()}
 
 
-def table(d, columns):
-    """Per practice bucket: events, mean outcome and each model's AUC on the outcome."""
+def metric(d):
+    """AUC for a 0/1 outcome, Pearson r otherwise."""
+    return "AUC" if set(d["outcome"].dropna().unique()) <= {0, 1} else "r"
+
+
+def _score(y, p, m):
     from sklearn.metrics import roc_auc_score
+    if y.nunique() < 2:
+        return np.nan
+    return roc_auc_score(y, p) if m == "AUC" else np.corrcoef(y, p)[0, 1]
+
+
+def table(d, columns):
+    """Per practice bucket: events, mean outcome and each model's AUC (or r) on the outcome."""
+    m = metric(d)
     b = d.dropna(subset=["target_opportunity"]).copy()
     b["earlier attempts"] = pd.cut(b["target_opportunity"], BUCKETS, labels=LABELS)
     rows = []
     for bucket, g in b.groupby("earlier attempts", observed=True):
         row = {"earlier attempts": bucket, "events": len(g), "mean outcome": g["outcome"].mean()}
         for name, col in columns.items():
-            row[f"{name} AUC"] = roc_auc_score(g["outcome"], g[col]) if g["outcome"].nunique() > 1 else np.nan
+            row[f"{name} {m}"] = _score(g["outcome"], g[col], m)
         rows.append(row)
     return pd.DataFrame(rows)

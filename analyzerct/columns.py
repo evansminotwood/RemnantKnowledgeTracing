@@ -12,10 +12,11 @@ import pandas as pd
 import yaml
 
 REMNANT_FIELDS = ["order", "score", "skill", "problem", "user"]
-FIELDS = {"rct_students": ["order", "score", "problem", "user"],
+FIELDS = {"rct_students": ["order", "score", "skill", "problem", "user"],
           "rct_data": ["user", "log", "problem", "class", "treatment", "outcome", "prior5"]}
-OPTIONAL = {"rct_data": {"problem", "class", "prior5"}}
-COMMENTS = {("rct_data", "log"): "matches rct_students.order",
+OPTIONAL = {"rct_students": {"skill"}, "rct_data": {"problem", "class", "prior5"}}
+COMMENTS = {("rct_students", "skill"): "optional: blank = each problem's skill from the remnant",
+            ("rct_data", "log"): "matches rct_students.order",
             ("rct_data", "problem"): "optional: clusters standard errors by problem",
             ("rct_data", "class"): "optional: clusters standard errors by class",
             ("rct_data", "treatment"): "column or expression, 1 = treated",
@@ -95,6 +96,7 @@ def infer(remnant_cols, remnant, students, rct):
     st["problem"] = pick("rct_students", "problem", students,
                          lambda c: _is_int(c) and _share_in(c, remnant_problems) >= 0.5,
                          [[r["problem"]], ["re:problem|item|question"]])
+    st["skill"] = pick("rct_students", "skill", students, _is_int, [[r["skill"]], ["re:skill|kc"]])
     st["order"] = pick("rct_students", "order", students, lambda c: _is_int(c) and _unique(c),
                        [[r["order"]], ["re:^pl_id$|order|log"], ["re:id$"]])
     s["rct_students"] = {f: st[f] for f in FIELDS["rct_students"]}

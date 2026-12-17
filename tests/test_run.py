@@ -87,3 +87,26 @@ def test_cold_start(files, tmp_path):
     cs = pd.read_csv(out / "cold_start.csv")
     assert {"earlier attempts", "events", "BKT AUC", "Prior5 AUC"} <= set(cs.columns)
     assert "## Cold start" in (out / "summary.md").read_text()
+
+
+def test_model_config_linear_with_a_covariate(files, tmp_path):
+    out = tmp_path / "out"
+    cfg = tmp_path / "model.yaml"
+    cfg.write_text("family: linear\nformula: outcome ~ treatment * control + prior_5_across\n")
+    _run(files, out, "--Prior5", "--BKT", "--model-config", str(cfg))
+    eff = pd.read_csv(out / "effects.csv")
+    assert set(eff["control"]) == {"Unadjusted", "Prior5", "BKT"} and set(eff["family"]) == {"linear"}
+    assert "treatment OR" not in eff and "interaction coef" in eff
+    text = (out / "summary.md").read_text()
+    assert "outcome ~ treatment * control + prior_5_across" in text and "odds ratio" not in text
+
+    # a continuous outcome is kept as is
+    rct = pd.read_csv(files / "rct_data.csv")
+    rct["next_problem_across"] = rct["prior_5_across"] * 10
+    for f in ["remnant.csv", "rct_students.csv"]:
+        (tmp_path / f).write_bytes((files / f).read_bytes())
+    rct.to_csv(tmp_path / "rct_data.csv", index=False)
+    cfg.write_text("family: linear\n")
+    _run(tmp_path, tmp_path / "out2", "--Prior5", "--model-config", str(cfg), schema=out.parent / "out_schema.yaml")
+    assert "effect (units)" in pd.read_csv(tmp_path / "out2" / "effects.csv")
+    assert "outcome units" in (tmp_path / "out2" / "summary.md").read_text()

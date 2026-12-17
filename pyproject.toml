@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Estimate an RCT's treatment effect, controlling for prior knowledge with models trained on the remnant"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "formulaic>=1.2.2",
     "numpy",
     "pandas",
     "pyBKT",

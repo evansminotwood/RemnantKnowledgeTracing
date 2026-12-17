@@ -1,0 +1,17 @@
+# Treatment-effect model, passed with --model-config model.yaml (these are the defaults).
+#
+# family: logistic (0/1 outcome; effect in percentage points, plus the treatment odds ratio)
+#         linear   (0/1 outcome as a linear probability model, effect in percentage points;
+#                   or any numeric outcome, effect in the outcome's units)
+# formula: R-style (formulaic). Names you can use:
+#   outcome, treatment   the trial's outcome and 0/1 condition (from schema.yaml)
+#   control              each knowledge-tracing model's prediction in turn; the Unadjusted row drops it
+#   user, problem, prior5   the schema's rct_data columns
+#   any other name       a column of rct_data, used as is (rows missing it are dropped);
+#                        for classes use the column itself, e.g. C(class_id): `class` is a Python keyword
+#   e.g. outcome ~ treatment * control + prior_5_across
+#        outcome ~ treatment + control + C(class_id)
+# center: variables to center before fitting, so treatment's coefficient is at their mean
+family: logistic
+formula: outcome ~ treatment * control
+center: [control]

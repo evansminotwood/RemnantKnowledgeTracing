@@ -62,18 +62,25 @@ def remnant(path, cols, exclude):
 
 
 def history(df, cols, exclude, skills):
-    """Scored logs of the RCT students; skill_id comes from the remnant's problem -> skill map (NaN if unknown)."""
+    """Scored logs of the RCT students. skill_id is rct_students' own skill column when the schema names one, and
+    otherwise (or where it is blank) the remnant's skill for that problem; NaN if neither has one."""
     d = _scored_logs(apply_exclude(df, exclude, "rct_students"), cols, "rct_students")
-    d["skill_id"] = d["problem_id"].map(skills)
-    log(f"[rct_students] logs whose problem has a remnant skill: {d['skill_id'].notna().mean():.1%}")
+    own = d["skill_id"] if "skill_id" in d else pd.Series(np.nan, index=d.index)
+    d["skill_id"] = own.fillna(d["problem_id"].map(skills))
+    log(f"[rct_students] logs with a skill: {d['skill_id'].notna().mean():.1%} "
+        f"({own.notna().mean():.1%} from rct_students' own column, the rest from the remnant)")
     return d
 
 
-def rct(df, cols, exclude):
-    """One row per trial event. treatment and outcome may be expressions; missing outcomes count as 0 and
-    missing prior5 / class as 0, as in the original analysis."""
+def rct(df, cols, exclude, binary=True, extra=()):
+    """One row per trial event. treatment and outcome may be expressions; missing prior5 / class count as 0, as in
+    the original analysis. A 0/1 outcome (binary, for logistic) is rounded down and missing counts as 0; any other
+    outcome (linear) is kept as is, missing dropped later. `extra` are rct_data columns the model formula uses."""
     n = len(df)
     df = apply_exclude(df, exclude, "rct_data")
+    absent = [c for c in extra if c not in df]
+    if absent:
+        raise SystemExit(f"the model formula uses {absent}, which rct_data does not have")
     out = pd.DataFrame({"user": df[cols["user"]], "log": df[cols["log"]]})
     for f in ["problem", "class"]:
         out[f] = df[cols[f]].fillna(0) if cols[f] else 0
@@ -81,15 +88,23 @@ def rct(df, cols, exclude):
     if not set(pd.unique(treat.dropna())) <= {0, 1}:
         raise SystemExit(f"rct_data.treatment ({cols['treatment']}) must be 0/1 or True/False")
     out["treatment"] = treat.fillna(0).astype(int)
-    y = np.floor(df.eval(cols["outcome"], engine="python").astype(float))
-    if not set(y.dropna().unique()) <= {0, 1}:
-        raise SystemExit(f"rct_data.outcome ({cols['outcome']}) must be 0/1 after rounding down")
-    out["outcome"] = y.fillna(0).astype(int)
+    y = df.eval(cols["outcome"], engine="python").astype(float)
+    if binary:
+        y = np.floor(y)
+        if not set(y.dropna().unique()) <= {0, 1}:
+            raise SystemExit(f"rct_data.outcome ({cols['outcome']}) must be 0/1 after rounding down for a logistic "
+                             "model; use family: linear in the model config for other outcomes")
+        out["outcome"] = y.fillna(0).astype(int)
+    else:
+        out["outcome"] = y
     if cols["prior5"]:
         out["prior5"] = df[cols["prior5"]].fillna(0).astype(float)
+    for c in extra:
+        out[c] = df[c]
     out = out.reset_index(drop=True)
     log(f"[rct_data] {n:,} rows -> {len(out):,} trial events | {out['user'].nunique():,} students | "
-        f"treated share {out['treatment'].mean():.3f} | missing outcome set to 0: {y.isna().sum():,}")
+        f"treated share {out['treatment'].mean():.3f} | missing outcome "
+        f"{'set to 0' if binary else 'dropped'}: {y.isna().sum():,}")
     return out
 
 

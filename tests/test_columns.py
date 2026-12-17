@@ -23,7 +23,8 @@ def _infer(files, rct=None):
 
 def test_infer_finds_every_column(files):
     s, notes = _infer(files)
-    assert s["rct_students"] == {"order": "pl_id", "score": "discrete_score", "problem": "problem_id", "user": "user_xid"}
+    assert s["rct_students"] == {"order": "pl_id", "score": "discrete_score", "skill": None, "problem": "problem_id",
+                                 "user": "user_xid"}
     assert s["rct_data"] == {"user": "user_xid", "log": "pl_id", "problem": "problem_id", "class": "class_id",
                              "treatment": "condition", "outcome": "next_problem_across", "prior5": "prior_5_across"}
     assert columns.missing(s) == []
@@ -49,3 +50,11 @@ def test_schema_round_trip(files, tmp_path):
     back = columns.read(path)
     assert back["rct_data"] == s["rct_data"] and back["rct_students"] == s["rct_students"]
     assert back["exclude"] == ["user_xid <= 1000"]
+
+
+def test_infer_finds_rct_students_skill(files):
+    students = pd.read_csv(files / "rct_students.csv")
+    students["skill_id"] = (students["problem_id"] - 100) // 3
+    s, _ = columns.infer(columns.parse_colspec(SPEC), pd.read_csv(files / "remnant.csv"), students,
+                         pd.read_csv(files / "rct_data.csv"))
+    assert s["rct_students"]["skill"] == "skill_id"

@@ -1,12 +1,13 @@
 remnant:   # from the command line
   order:     end_time
   score:     discrete_score
-  skill:                                  # none: each problem is its own skill
+  skill:     skill_id
   problem:   problem_id
   user:      user_xid
 rct_students:
   order:     id
   score:     discrete_score
+  skill:     skill_id                     # optional: blank = each problem's skill from the remnant
   problem:   problem_id
   user:      user_xid
 rct_data:
