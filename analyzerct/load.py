@@ -63,11 +63,11 @@ def remnant(path, cols, exclude):
 
 def history(df, cols, exclude, skills):
     """Scored logs of the RCT students. skill_id is rct_students' own skill column when the schema names one, and
-    otherwise (or where it is blank) the remnant's skill for that problem; NaN if neither has one."""
+    otherwise (or where it is blank) the remnant's skill for that problem; -1 if neither has one."""
     d = _scored_logs(apply_exclude(df, exclude, "rct_students"), cols, "rct_students")
     own = d["skill_id"] if "skill_id" in d else pd.Series(np.nan, index=d.index)
-    d["skill_id"] = own.fillna(d["problem_id"].map(skills))
-    log(f"[rct_students] logs with a skill: {d['skill_id'].notna().mean():.1%} "
+    d["skill_id"] = own.fillna(d["problem_id"].map(skills)).fillna(-1).astype(int)
+    log(f"[rct_students] logs with a skill: {(d['skill_id'] != -1).mean():.1%} "
         f"({own.notna().mean():.1%} from rct_students' own column, the rest from the remnant)")
     return d
 
