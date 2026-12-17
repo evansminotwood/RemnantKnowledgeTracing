@@ -109,6 +109,6 @@ def rct(df, cols, exclude, binary=True, extra=()):
 
 
 def skill_map(remnant):
-    """problem_id -> skill_id from the remnant (rct_students carries no skills)."""
-    m = remnant.dropna(subset=["skill_id"]).drop_duplicates("problem_id")
-    return m.set_index("problem_id")["skill_id"].astype(int)
+  """problem_id -> skill_id from the remnant (rct_students carries no skills)."""
+  m = remnant.drop_duplicates("problem_id")
+  return m.set_index("problem_id")["skill_id"].fillna(-1).astype(int)
