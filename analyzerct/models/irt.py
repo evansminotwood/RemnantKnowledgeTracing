@@ -50,6 +50,13 @@ def fit(remnant, device="cpu", seed=0):
         opt.step()
         if epoch == 1 or epoch % 50 == 0 or epoch == EPOCHS:
             log(f"[IRT] epoch {epoch}/{EPOCHS} loss {loss.item():.4f}")
+    with torch.no_grad():
+        m, s = theta.mean(), theta.std()
+        b_out = (b - m) / s
+        a_out = torch.exp(log_a) * s
+        n_unknown = int(counts[counts < MIN_COUNT].sum())
+        if n_unknown == 0 and vocab:
+            b_out[0], a_out[0] = b_out[1:].median(), a_out[1:].median()
     return pd.DataFrame({"problem_id": [-1] + list(vocab), "b": b.detach().cpu().numpy(),
                          "a": torch.exp(log_a).detach().cpu().numpy(),
                          "n_train": [int(counts[counts < MIN_COUNT].sum())] + [int(counts[p]) for p in vocab]})
